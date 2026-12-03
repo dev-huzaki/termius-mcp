@@ -1,6 +1,6 @@
 # Termius MCP
 
-[English](README.md)
+[English](README.md) · [Русский](README.ru.md) · [Українська](README.uk.md)
 
 **让 AI 直接协作于你正在使用的 Termius 会话。**
 

@@ -1,6 +1,6 @@
 # Termius MCP
 
-[中文文档](README.zh-CN.md) · [Quick start](#install) · [Security](SECURITY.md) · [Validation](docs/VALIDATION.md)
+[中文文档](README.zh-CN.md) · [Русский](README.ru.md) · [Українська](README.uk.md) · [Quick start](#install) · [Security](SECURITY.md) · [Validation](docs/VALIDATION.md)
 
 **Your Termius sessions, ready for AI.**
 
@@ -18,9 +18,9 @@ an official Termius integration.
 
 The adapter uses Termius's existing sessions and native transfer queue through
 its local debugging interface. It does not create a separate SSH/SFTP client.
-A running Termius that reports another version than the one pinned for its platform
-is rejected before anything is injected; Linux desktop support has not been
-implemented. See [Windows](#windows) for what differs there and what has been
+A running Termius that reports a version other than 9.38.1 or 10.4.1 (or the one
+build named by `TERMIUS_VERSION`) is rejected before anything is injected; Linux
+desktop support has not been implemented. See [Windows](#windows) for what differs there and what has been
 validated.
 
 ## Why pair it with Computer Use?
@@ -91,7 +91,7 @@ transfer-queue interfaces. Removing the check does not establish compatibility.
 Clone this repository and create a Python environment:
 
 ```sh
-git clone https://github.com/dk23lhl/termius-mcp.git
+git clone https://github.com/dev-huzaki/termius-mcp.git
 cd termius-mcp
 python3.12 -m venv .venv
 .venv/bin/python -m pip install -r requirements.lock
@@ -237,7 +237,7 @@ does not count as completion. Native overwrite dialogs remain for you to handle.
   input was delivered; inspect the existing session or transfer before retrying.
 - Claims coordinate cooperating MCP processes. They do not block human typing or
   prevent a local process from connecting directly to the debug port.
-- `TERMIUS_CONNECT_ALLOW` restricts `connect_host` only, not access to existing
+- `TERMIUS_CONNECT_ALLOW` restricts `connect_host` (and `open_sftp`) only, not access to existing
   sessions. It is not a complete host-access policy.
 
 ## Windows
@@ -270,12 +270,24 @@ unchanged: any local process can use the open port.
 claude mcp add termius -s user -e TERMIUS_CDP_PORT=9222 -e TERMIUS_HOSTKEY=ask -- C:\path\to\termius-mcp\.venv\Scripts\python.exe C:\path\to\termius-mcp\server.py
 ```
 
+**opencode** (`%USERPROFILE%\.config\opencode\opencode.json`, `mcp` section):
+
+```json
+"termius": {
+  "type": "local",
+  "command": ["C:/path/to/termius-mcp/.venv/Scripts/python.exe", "C:/path/to/termius-mcp/server.py"],
+  "enabled": true,
+  "environment": { "TERMIUS_CDP_PORT": "9222", "TERMIUS_HOSTKEY": "ask" }
+}
+```
+
 For Codex, use the same two paths in `codex-mcp.toml.example`, written with forward
 slashes or doubled backslashes inside the TOML strings.
 
 **What differs on Windows**
 
-- The running Termius must report **10.4.1**; macOS keeps its 9.38.1 pin. Only the
+- **Termius 10.4.1** is the Windows build this fork targets (the version check accepts
+  9.38.1 and 10.4.1 on both platforms; `TERMIUS_VERSION` pins one exact build). Only the
   primary window of the per-user install (`%LOCALAPPDATA%\Programs\Termius`, or
   `TERMIUS_APP_DIR`) is accepted.
 - Claims and locks live in `%LOCALAPPDATA%\termius-mcp\locks` (override with
