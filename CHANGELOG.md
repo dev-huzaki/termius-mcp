@@ -24,7 +24,8 @@
   background (`open -g -a /Applications/Termius.app`) and wait until the bridge reports
   ready, instead of failing with "no Termius main window". macOS only. It never opens
   the port or restarts Termius. `TERMIUS_AUTO_WAKE=0` disables it; `TERMIUS_WAKE_TIMEOUT`
-  sets the wait in seconds (default 8, 1-30).
+  sets the wait in seconds (default 8, 1-30). The Claude Code plugin exposes both as
+  `auto_wake` and `wake_timeout`.
 
 - Refuse common REPL and shell continuation prompts (`>`, `>>>`, zsh `dquote>`, psql, mysql,
   sqlite, irb/pry, redis-cli) before typing a command.
