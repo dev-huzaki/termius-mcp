@@ -3,34 +3,38 @@
 // cross the bridge. Runtime compatibility must still be checked on the real app.
 (() => {
   const bridge = window.__kc;
-  const fibers = () => {
+  const walkFibers = fn => {
     const root = document.getElementById('root');
     const key = root && Object.keys(root).find(k => k.startsWith('__reactContainer'));
     if (!key) throw new Error('Termius React root unavailable');
-    const result = [], seen = new WeakSet(), queue = [root[key]];
-    for (let i = 0; i < queue.length && i < 60000; i++) {
-      const f = queue[i];
+    const seen = new WeakSet(), stack = [root[key]];
+    for (let visited = 0; stack.length && visited < 60000; visited++) {
+      const f = stack.pop();
       if (!f || typeof f !== 'object' || seen.has(f)) continue;
-      seen.add(f); result.push(f);
-      if (f.child) queue.push(f.child);
-      if (f.sibling) queue.push(f.sibling);
+      seen.add(f);
+      if (fn(f) === false) break;
+      if (f.sibling) stack.push(f.sibling);
+      if (f.child) stack.push(f.child);
     }
-    return result;
   };
   const instances = pred => {
     const found = new Set();
-    for (const f of fibers()) {
+    walkFibers(f => {
       const n = f.stateNode;
       try { if (n && typeof n === 'object' && !(n instanceof Node) && pred(n)) found.add(n); } catch (e) {}
-    }
+    });
     return [...found];
   };
+  const isValidStore = s => !!(s && typeof s.getState === 'function' && typeof s.dispatch === 'function');
+  let cachedStore = null;
   const store = () => {
-    for (const f of fibers()) {
+    if (isValidStore(cachedStore)) return cachedStore;
+    walkFibers(f => {
       const p = f.memoizedProps;
       const s = p?.store || p?.value?.store;
-      if (s && typeof s.getState === 'function' && typeof s.dispatch === 'function') return s;
-    }
+      if (isValidStore(s)) { cachedStore = s; return false; }
+    });
+    if (isValidStore(cachedStore)) return cachedStore;
     throw new Error('compatible Termius store not found');
   };
   // The two-panel SFTP component. Identified by what this adapter uses (the shared
@@ -42,14 +46,36 @@
   const isPane = n => typeof n.handleTransfer === 'function'
     && 'sftpSessionLeft' in n && 'sftpSessionRight' in n
     && !!n.state && typeof n.state === 'object' && ('hostLeft' in n.state || 'hostRight' in n.state);
-  const panes = () => instances(isPane);
-  const maybePane = () => {
-    const found = panes();
+  const isContainer = n => typeof n.ensureSession === 'function' && n.props
+    && typeof n.props.sftpContainerId === 'string';
+  const scanSftp = ({needApp = false, needHosts = false} = {}) => {
+    const panesSet = new Set(), containersList = new Set();
+    const apps = needApp ? new Set() : null;
+    const hostsLists = needHosts ? new Set() : null;
+    const checkStore = !isValidStore(cachedStore);
+    walkFibers(f => {
+      if (checkStore && !cachedStore) {
+        const p = f.memoizedProps;
+        const s = p?.store || p?.value?.store;
+        if (isValidStore(s)) cachedStore = s;
+      }
+      const n = f.stateNode;
+      if (!n || typeof n !== 'object' || n instanceof Node) return;
+      try { if (isPane(n)) panesSet.add(n); } catch (e) {}
+      try { if (isContainer(n)) containersList.add(n); } catch (e) {}
+      if (apps) try { if (typeof n.openTab === 'function' && typeof n.openSftpTab === 'function') apps.add(n); } catch (e) {}
+      if (hostsLists) try { if (typeof n.connectToHostsImpl === 'function') hostsLists.add(n); } catch (e) {}
+    });
+    return {panes: [...panesSet], containersList: [...containersList],
+      apps: apps ? [...apps] : null, hostsLists: hostsLists ? [...hostsLists] : null};
+  };
+  const maybePane = pre => {
+    const found = pre || instances(isPane);
     if (found.length > 1) throw new Error(`${found.length} SFTP views are mounted in this Termius window; nothing was done`);
     return found[0] || null;
   };
-  const pane = () => {
-    const p = maybePane();
+  const pane = pre => {
+    const p = maybePane(pre);
     if (!p) throw new Error('no SFTP view is open in this Termius window; call open_sftp, or open SFTP in Termius');
     return p;
   };
@@ -57,10 +83,9 @@
   // One container per pane (sftp-container-left/right): it runs the connection flow,
   // holds the connected session and the listing state. Tied to the pane through the
   // session callback the pane hands it, so a container of some other view never matches.
-  const containers = p => {
+  const containers = (p, pre) => {
     const out = {};
-    for (const n of instances(n => typeof n.ensureSession === 'function' && n.props
-        && typeof n.props.sftpContainerId === 'string')) {
+    for (const n of (pre || instances(isContainer))) {
       for (const side of SIDES) {
         if (n.props.onSessionUpdate === p['handleSessionUpdate' + side]
             || (!p['handleSessionUpdate' + side] && n.props.sftpContainerId === 'sftp-container-' + side.toLowerCase())) {
@@ -122,8 +147,8 @@
   const norm = s => String(s || '').replace(/\/+$/, '') || '/';
   // Connected panes only: a pane whose new host is still connecting holds the PREVIOUS
   // session, which must never be listed or uploaded to under the new host's name.
-  const sessionEntries = p => {
-    const cs = containers(p);
+  const sessionEntries = (p, preCs) => {
+    const cs = preCs || containers(p);
     return SIDES.map(side => ({side, session: p['sftpSession' + side], host: p.state?.['host' + side],
       status: paneStatus(p, side, cs)})).filter(e => e.session?.sessionId && e.status.status === 'connected');
   };
@@ -140,10 +165,44 @@
   };
   const jobs = new Map();
   const uploadTag = Symbol('termius-local-upload');
-  const visibleJob = j => ({transfer_id: j.token, native_task_id: j.nativeId || null,
-    status: j.status, finalized: j.finalized, session: j.session, local_path: j.localPath,
-    remote_directory: j.remoteDirectory, filename: j.filename, size: j.size,
-    progress: {...j.progress}, error: j.error || null, prior_errors: [...j.priorErrors]});
+  const detectOverwriteDialog = filename => {
+    if (!filename || typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return false;
+    const want = String(filename);
+    for (const b of document.querySelectorAll('button')) {
+      if ((b.textContent || '').trim() !== 'Replace') continue;
+      let n = b;
+      for (let i = 0; i < 12 && n.parentElement; i++) {
+        n = n.parentElement;
+        const text = n.textContent || '';
+        if (!/file already exists/i.test(text)) continue;
+        if (!text.includes(want)) continue;
+        const buttons = typeof n.querySelectorAll === 'function' ? [...n.querySelectorAll('button')] : [];
+        if (buttons.some(x => ['Stop', 'Skip'].includes((x.textContent || '').trim()))) return true;
+      }
+    }
+    return false;
+  };
+  const findRemoteConflict = async (destination, filename) => {
+    if (typeof destination.readDir !== 'function') return null;
+    const entries = await destination.readDir();
+    if (!Array.isArray(entries)) return null;
+    const exact = entries.find(e => e && e.filename === filename);
+    if (exact) return {entry: exact, exact: true};
+    const lower = filename.toLowerCase();
+    const ci = entries.find(e => e && typeof e.filename === 'string' && e.filename.toLowerCase() === lower);
+    return ci ? {entry: ci, exact: false} : null;
+  };
+  const visibleJob = j => {
+    const awaitingDialog = !j.finalized && !j.nativeId && j.status === 'preparing' && detectOverwriteDialog(j.filename);
+    return {
+      transfer_id: j.token, native_task_id: j.nativeId || null,
+      status: j.status, finalized: j.finalized,
+      needs_confirmation: awaitingDialog, prompt: awaitingDialog ? 'overwrite' : null,
+      session: j.session, local_path: j.localPath,
+      remote_directory: j.remoteDirectory, filename: j.filename, size: j.size,
+      progress: {...j.progress}, error: j.error || null, prior_errors: [...j.priorErrors],
+    };
+  };
   const progressFields = ['percentage', 'transferred', 'remaining', 'length', 'speed', 'filesTransferred'];
   const errorText = e => String(Array.isArray(e) ? e.map(x => x?.error || 'transfer error').join('; ')
     : e?.message || e || 'transfer error').slice(0, 2000);
@@ -164,31 +223,42 @@
     dispatch(s, 'CLOSE_TERMINAL', id);
     return {requested: true};
   };
-  bridge.sftpSessions = () => sessionEntries(pane()).map(e => ({
+  const formatSession = e => ({
     id: e.session.sessionId, side: e.side.toLowerCase(),
     local: e.session.sessionId === 'local-session',
     label: typeof e.host === 'object' ? e.host?.label || null : e.host || null,
     address: typeof e.host === 'object' ? e.host?.address || null : null,
     directory: e.session.path?.path || null,
-  }));
+  });
+  bridge.sftpSessions = () => {
+    const scan = scanSftp();
+    const p = pane(scan.panes);
+    return sessionEntries(p, containers(p, scan.containersList)).map(formatSession);
+  };
   // Both panes whatever their state, and whether the SFTP view exists at all.
   bridge.sftpPanes = () => {
-    const p = maybePane();
+    const scan = scanSftp();
+    const p = maybePane(scan.panes);
     if (!p) return {view_open: false, panes: []};
-    const cs = containers(p);
-    return {view_open: true, panes: SIDES.map(side => paneStatus(p, side, cs))};
+    const cs = containers(p, scan.containersList);
+    const entries = SIDES.map(side => ({side, session: p['sftpSession' + side],
+      host: p.state?.['host' + side], status: paneStatus(p, side, cs)}));
+    const sessions = entries
+      .filter(e => e.session?.sessionId && e.status.status === 'connected')
+      .map(formatSession);
+    return {view_open: true, panes: entries.map(e => e.status), sessions};
   };
 
   // The app root owns navigation (openTab) and the live Host instances the connection
   // flow needs (redux holds plain copies without the Host getters).
-  const appRoot = () => {
-    const found = instances(n => typeof n.openTab === 'function' && typeof n.openSftpTab === 'function');
+  const appRoot = pre => {
+    const found = pre || instances(n => typeof n.openTab === 'function' && typeof n.openSftpTab === 'function');
     if (found.length !== 1) throw new Error('Termius navigation not found; open SFTP in Termius by hand');
     return found[0];
   };
-  const liveHost = (app, h) => {
+  const liveHost = (app, h, preLists) => {
     const pools = [app.props?.existingHosts];
-    for (const n of instances(n => typeof n.connectToHostsImpl === 'function')) pools.push(n.props?.hosts);
+    for (const n of (preLists || instances(n => typeof n.connectToHostsImpl === 'function'))) pools.push(n.props?.hosts);
     for (const pool of pools) {
       const hits = (Array.isArray(pool) ? pool : []).filter(x => x && x.local_id === h.local_id);
       if (hits.length === 1) return hits[0];
@@ -227,22 +297,25 @@
   // jump hosts; nothing secret is read or passed. dryRun changes nothing at all.
   bridge.openSftp = async ({label, side = 'auto', dry_run: dryRun = false}) => {
     if (!['auto', 'left', 'right'].includes(side)) throw new Error(`side must be auto, left or right, not ${JSON.stringify(side)}`);
-    const s = store(), h = savedHost(label), app = appRoot(), live = liveHost(app, h);
+    let scan = scanSftp({needApp: true, needHosts: true});
+    const s = store(), h = savedHost(label), app = appRoot(scan.apps), live = liveHost(app, h, scan.hostsLists);
     const plan = {label: h.label || null, address: h.address || null, dry_run: !!dryRun,
       view_opened: false, side: null, action: null, replaced: null, local_pane: null};
-    let p = maybePane();
+    let p = maybePane(scan.panes);
     if (!p) {
       plan.view_opened = true;
       // A freshly mounted view starts with Local on the left and nothing on the right.
       if (dryRun) return {...plan, side: side === 'left' ? 'left' : 'right', action: 'connect',
         local_pane: side === 'left' ? 'set-right' : 'already'};
       app.openTab(sftpPath(app));
-      p = await until(maybePane, 5000);
+      p = await until(() => { scan = scanSftp(); return maybePane(scan.panes); }, 5000);
       if (!p) throw new Error('the SFTP view did not open within 5s; nothing was connected');
       // Its containers mount in the same commit; give React the tick it needs.
-      await until(() => Object.keys(containers(p)).length === 2, 2000);
+      if (Object.keys(containers(p, scan.containersList)).length < 2) {
+        await until(() => { scan = scanSftp(); return Object.keys(containers(p, scan.containersList)).length === 2; }, 2000);
+      }
     }
-    const cs = containers(p);
+    const cs = containers(p, scan.containersList);
     const status = Object.fromEntries(SIDES.map(x => [x, paneStatus(p, x, cs)]));
     const key = hostKey(live);
     const shows = x => hostKey(p.state['host' + x]) === key;
@@ -296,8 +369,8 @@
   bridge.sftpChangeDirectory = async (session, directory) => {
     if (typeof directory !== 'string' || !directory.startsWith('/') || /[\x00-\x1f\x7f-\x9f]/.test(directory))
       throw new Error('directory must be an absolute path without control characters');
-    const p = pane(), cs = containers(p);
-    const hits = sessionEntries(p).filter(e => e.session.sessionId === session);
+    const scan = scanSftp(), p = pane(scan.panes), cs = containers(p, scan.containersList);
+    const hits = sessionEntries(p, cs).filter(e => e.session.sessionId === session);
     if (hits.length !== 1) throw new Error('SFTP session missing, ambiguous or not connected; see list_sftp_sessions');
     const side = hits[0].side, c = cs[side];
     if (!c || typeof c.handleChangeDirectory !== 'function') throw new Error('unsupported native SFTP interface: no directory change entry point');
@@ -323,7 +396,8 @@
   };
 
   bridge.startUpload = async request => {
-    const {token, session, local_path, local_directory, filename, remote_directory, size} = request;
+    const {token, session, local_path, local_directory, filename, remote_directory, size, on_conflict = 'ask'} = request;
+    if (!['ask', 'replace'].includes(on_conflict)) throw new Error(`on_conflict must be ask or replace, not ${JSON.stringify(on_conflict)}`);
     if (!token || jobs.has(token)) throw new Error('unique transfer token required');
     // Local paths are POSIX on macOS and drive paths (C:\...) on Windows; remote ones are POSIX.
     const drive = p => /^[A-Za-z]:[\\/]/.test(p || '');
@@ -340,7 +414,7 @@
       for (const [key, j] of jobs) if (j.finalized) { jobs.delete(key); break; }
       if (jobs.size >= 100) throw new Error('too many active uploads');
     }
-    const p = pane(), s = store(), entries = sessionEntries(p);
+    const sftpScan = scanSftp(), p = pane(sftpScan.panes), s = store(), entries = sessionEntries(p, containers(p, sftpScan.containersList));
     const hits = entries.filter(e => e.session.sessionId === session && session !== 'local-session');
     if (hits.length !== 1) throw new Error('remote SFTP session missing, ambiguous or not connected; see list_sftp_sessions');
     const target = hits[0].session;
@@ -371,16 +445,63 @@
       throw new Error('local source is not the expected regular file or has changed');
     }
     // Repeat validation after asynchronous preparation and before starting a transfer.
-    if (!sessionEntries(p).some(e => e.session === target && norm(e.session.path?.path) === norm(remote_directory))) {
+    const scanAfter = scanSftp();
+    const pAfter = pane(scanAfter.panes);
+    if (!sessionEntries(pAfter, containers(pAfter, scanAfter.containersList))
+        .some(e => e.session === target && norm(e.session.path?.path) === norm(remote_directory))) {
       throw new Error('SFTP target changed during preparation; nothing uploaded');
     }
     for (const old of jobs.values()) {
       if (!old.finalized && old.session === session && old.filename === filename
           && norm(old.remoteDirectory) === norm(remote_directory)) throw new Error('upload already pending');
     }
+    const conflict = await findRemoteConflict(destination, filename);
+    if (conflict) {
+      const {entry, exact} = conflict;
+      const isDir = !!entry.isDirectory;
+      const isLink = !!(entry.isLink || entry.isSymbolicLink);
+      if (exact && isDir) throw new Error(`remote path already exists as a directory (${entry.filename}); cannot overwrite a directory with a file`);
+      if (exact && isLink) throw new Error(`remote path already exists as a symbolic link (${entry.filename}); handle it manually in Termius`);
+      if (on_conflict === 'ask') {
+        const base = norm(remote_directory);
+        const remotePath = (base === '/' ? '' : base) + '/' + entry.filename;
+        return {
+          transfer_id: null,
+          native_task_id: null,
+          status: 'awaiting_confirmation',
+          finalized: true,
+          needs_confirmation: true,
+          prompt: 'overwrite',
+          session,
+          local_path,
+          remote_directory,
+          filename,
+          size,
+          progress: {},
+          conflict: {
+            remote_path: remotePath,
+            existing_filename: entry.filename,
+            existing_size: Number.isFinite(entry.attrs?.size) ? entry.attrs.size : null,
+            exact_match: exact,
+            is_directory: isDir,
+            is_link: isLink,
+          },
+          error: null,
+          prior_errors: [],
+          next_step: 'Remote file already exists; pause and ask the user whether to replace (overwrite) it. Only after explicit user confirmation, call sftp_upload again with on_conflict="replace".',
+        };
+      }
+    }
     const j = {token, session, filename, size, localPath: local_path, remoteDirectory: remote_directory,
-      status: 'preparing', finalized: false, progress: {}, nativeId: null, error: null, priorErrors: []};
+      status: 'preparing', finalized: false, progress: {}, nativeId: null, error: null, priorErrors: [],
+      waiters: new Set()};
     jobs.set(token, j);
+    const wakeJob = () => {
+      if (!j.waiters.size) return;
+      const fns = [...j.waiters];
+      j.waiters.clear();
+      for (const fn of fns) fn();
+    };
     const existing = new Set(transferQueue(s).keys());
     let unsubscribe = () => {}, listeners = [], tracked = null;
     const finish = (status, error) => {
@@ -389,6 +510,7 @@
       unsubscribe();
       if (tracked) for (const [event, fn] of listeners) tracked.removeListener(event, fn);
       listeners = [];
+      wakeJob();
     };
     const scan = () => {
       if (j.nativeId || j.finalized) return;
@@ -415,6 +537,7 @@
             j.status = 'failed'; j.error = errorText(e);
             j.priorErrors.push(j.error);
             if (j.priorErrors.length > 20) j.priorErrors.shift();
+            wakeJob();
           }],
           ['skip', () => finish('incomplete', 'files were skipped')],
           ['close', () => finish('cancelled', 'native transfer closed without confirmed completion')],
@@ -429,21 +552,53 @@
       }
     };
     unsubscribe = s.subscribe(scan);
-    // Native UI may wait for an overwrite/error dialog. Return the job immediately;
-    // never press its buttons or silently start another transfer on timeout.
-    Promise.resolve().then(() => p.handleTransfer({source, destination, items: [item],
+    // Native UI may wait for an overwrite/error dialog when conflict pre-check was unavailable
+    // or a race occurred. Never press its buttons or silently start another transfer on timeout.
+    const transferPayload = {source, destination, items: [item],
       getSessionId: () => session,
       throttleRefresh: () => { const fn = p['throttleRefresh' + hits[0].side]; if (typeof fn === 'function') fn(); },
-    })).then(() => {
+    };
+    if (on_conflict === 'replace') transferPayload.skipConflictResolver = true;
+    Promise.resolve().then(() => p.handleTransfer(transferPayload)).then(() => {
       scan();
-      if (!j.nativeId && !j.finalized) finish('unknown', 'native UI returned without an observable transfer; inspect its dialog, do not retry');
-    }).catch(e => finish('failed', errorText(e)));
+      if (!j.nativeId && !j.finalized) finish('unknown', 'native UI returned without an observable transfer (overwrite dialog may have been skipped); inspect Termius, do not retry');
+    }).catch(e => {
+      if (e && e.name === 'SftpUserError') finish('cancelled', 'native transfer stopped in overwrite dialog');
+      else finish('failed', errorText(e));
+    });
     return visibleJob(j);
   };
   bridge.transferStatus = token => {
     const j = jobs.get(token);
     if (!j) throw new Error('transfer record unavailable (renderer reloaded or ID unknown); do not retry automatically');
     return visibleJob(j);
+  };
+  bridge.waitTransfer = (token, waitMs = 5000) => {
+    const j = jobs.get(token);
+    if (!j) throw new Error('transfer record unavailable (renderer reloaded or ID unknown); do not retry automatically');
+    const terminal = j.finalized || ['completed', 'failed', 'cancelled', 'incomplete', 'unknown'].includes(j.status);
+    const awaitingDialog = !j.finalized && !j.nativeId && j.status === 'preparing' && detectOverwriteDialog(j.filename);
+    if (terminal || awaitingDialog || !(waitMs > 0) || typeof setTimeout !== 'function') return visibleJob(j);
+    return new Promise(resolve => {
+      let done = false;
+      let timer = null;
+      let poll = null;
+      const finishWait = () => {
+        if (done) return;
+        done = true;
+        j.waiters.delete(finishWait);
+        if (timer != null && typeof clearTimeout === 'function') clearTimeout(timer);
+        if (poll != null && typeof clearInterval === 'function') clearInterval(poll);
+        resolve(visibleJob(j));
+      };
+      j.waiters.add(finishWait);
+      if (!j.nativeId && j.status === 'preparing' && typeof setInterval === 'function') {
+        poll = setInterval(() => {
+          if (j.finalized || j.nativeId || detectOverwriteDialog(j.filename)) finishWait();
+        }, 200);
+      }
+      timer = setTimeout(finishWait, Math.min(waitMs, 5000));
+    });
   };
   return true;
 })()

@@ -136,8 +136,12 @@ open -a /Applications/Termius.app
 ```
 
 After a normal restart, the `lsof` command above should show no listener. The MCP
-server itself never opens the port or restarts Termius. Read [SECURITY.md](SECURITY.md)
-before enabling access.
+server itself never opens the port or restarts Termius. If Termius is already
+running on the debug port with its main window closed, the server automatically
+reopens the main window in the background (`open -g -a /Applications/Termius.app`)
+and waits for it to initialize (`TERMIUS_AUTO_WAKE=0` disables this;
+`TERMIUS_WAKE_TIMEOUT` sets the wait limit in seconds, default `8`). Read
+[SECURITY.md](SECURITY.md) before enabling access.
 
 ### Configure Codex
 
@@ -210,13 +214,21 @@ changed-key dialogs are never accepted automatically.
    checked on the resolved path. Set `TERMIUS_UPLOAD_ROOTS` to `:`-separated
    absolute directories to allow uploads only from there; a value that names no
    directory (such as `:`) is a configuration error, not "no limit".
-4. If waiting times out, query the returned `transfer_id` with
+4. By default (`on_conflict="ask"`, or `TERMIUS_SFTP_OVERWRITE=ask`), if a matching
+   remote file already exists, `sftp_upload` pauses before starting the transfer and
+   returns `status="awaiting_confirmation"` (`needs_confirmation=true`,
+   `prompt="overwrite"`). The agent stops and asks whether to replace it; only after
+   confirmation should it re-call `sftp_upload` with `on_conflict="replace"` (or set
+   `TERMIUS_SFTP_OVERWRITE=replace` to make replacement the default).
+5. If waiting times out, query the returned `transfer_id` with
    `sftp_transfer_status`. **Do not upload the file again just because waiting
    timed out.**
 
 The tool observes native queue progress and error/end events; it does not read
 pixels from the progress bar. `100%` progress or a disappearing queue row alone
-does not count as completion. Native overwrite dialogs remain for you to handle.
+does not count as completion. If a native overwrite dialog still opens (for
+example from a race), `sftp_upload` stops waiting immediately and returns
+`prompt="overwrite"`, leaving its buttons for you to handle in Termius.
 
 ## Interpret results carefully
 
